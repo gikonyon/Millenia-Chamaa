@@ -1,4 +1,4 @@
-# Millenia Chama
+# Millenia Group Ventures
 
 1. Google Cloud: create a project, enable billing and the **Cloud SQL Admin API**.
 2. Create a PostgreSQL instance (public IP, no authorised networks), a database `chama` and a user `chama_app`. Turn on automated backups.
