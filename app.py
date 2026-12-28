@@ -1,161 +1,333 @@
-import datetime as dt, re, csv, io
-import pandas as pd, sqlalchemy as sa, streamlit as st
-from google.cloud.sql.connector import Connector
-from google.oauth2 import service_account
+import csv
+import datetime as dt
+import io
+import re
+from datetime import datetime, timezone
+
+import pandas as pd
+import streamlit as st
+
+from storage import (
+    append_row,
+    has_live_reference,
+    push_file_to_drive,
+    read_tab,
+    update_cell_by_id,
+)
 
 st.set_page_config(page_title="Millenia Chama", layout="wide")
+
 try:
-    missing = [k for k in ["auth", "access", "db", "gcp"] if k not in st.secrets]
+    missing = [k for k in ["auth", "access", "storage"] if k not in st.secrets]
 except Exception:
-    missing = ["auth", "access", "db", "gcp"]
+    missing = ["auth", "access", "storage"]
+
 if missing:
-    st.error("Setup incomplete. Add these sections in the app's Secrets: " + ", ".join(missing))
+    st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
     st.stop()
-if not st.user.is_logged_in:
+
+if not hasattr(st, "user") or not getattr(st.user, "is_logged_in", False):
     st.title("Millenia Chama")
     st.button("Sign in with Google", on_click=st.login)
     st.stop()
-email = str(st.user.email).lower()
-officers = [e.lower() for e in st.secrets["access"]["officers"]]
-viewers = [e.lower() for e in st.secrets["access"]["members"]]
+
+email = str(getattr(st.user, "email", "")).strip().lower()
+officers = [e.strip().lower() for e in st.secrets["access"].get("officers", [])]
+viewers = [e.strip().lower() for e in st.secrets["access"].get("members", [])]
+
 st.sidebar.write(email)
 st.sidebar.button("Sign out", on_click=st.logout)
-if email not in officers + viewers or not st.user.get("email_verified"):
+
+if email not in officers + viewers or not st.user.get("email_verified", True):
     st.error("This account has no access. Ask a chama official to add it.")
     st.stop()
+
 officer = email in officers
+storage_cfg = dict(st.secrets["storage"])
 
-@st.cache_resource
-def engine():
-    creds = service_account.Credentials.from_service_account_info(
-        dict(st.secrets["gcp"]), scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    conn, c = Connector(credentials=creds, refresh_strategy="lazy"), st.secrets["db"]
-    return sa.create_engine("postgresql+pg8000://", pool_pre_ping=True, creator=lambda: conn.connect(
-        c["instance"], "pg8000", user=c["user"], password=c["password"], db=c["name"]))
 
-def q(sql, **p):
-    with engine().connect() as c:
-        return pd.DataFrame(c.execute(sa.text(sql), p).mappings().all())
+@st.cache_data(ttl=30, show_spinner=False)
+def _load_tab_cached(
+    spreadsheet_id: str,
+    folder_id: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    tab_name: str,
+) -> pd.DataFrame:
+    cfg = {
+        "spreadsheet_id": spreadsheet_id,
+        "folder_id": folder_id,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+    }
+    return read_tab(cfg, tab_name)
 
-def run(sql, **p):
-    with engine().begin() as c:
-        c.execute(sa.text(sql), p)
 
-inv = q("select * from investments order by type,name")
-for col in ["invested", "current_value", "rate", "wht"]:
-    inv[col] = inv[col].astype(float)
-members = q("select * from members order by name")
-names = dict(zip(members.get("id", []), members.get("name", [])))
-tx = q("select * from tx order by tx_date desc,id desc")
-if not tx.empty:
-    tx["amount"] = tx["amount"].astype(float)
-live = tx[tx.void_reason.isna()] if not tx.empty else tx
+def load_safe(tab: str) -> pd.DataFrame:
+    try:
+        return _load_tab_cached(
+            str(storage_cfg.get("spreadsheet_id", "")),
+            str(storage_cfg.get("folder_id", "")),
+            str(storage_cfg.get("client_id", "")),
+            str(storage_cfg.get("client_secret", "")),
+            str(storage_cfg.get("refresh_token", "")),
+            tab,
+        )
+    except Exception as exc:
+        st.warning(f"Could not read '{tab}' tab: {exc}")
+        return pd.DataFrame()
+
+
+def to_float_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if df.empty or col not in df.columns:
+        return pd.Series(dtype=float)
+    cleaned = df[col].astype(str).str.replace(",", "", regex=False).str.replace("KES", "", regex=False).str.strip()
+    return pd.to_numeric(cleaned, errors="coerce").fillna(0.0)
+
+
+df_members = load_safe("members")
+df_accounts = load_safe("accounts")
+df_inv = load_safe("investments")
+df_tx = load_safe("contributions")
+df_ver = load_safe("verifications")
+
 year = dt.date.today().year
+month_now = dt.date.today().month
+
+# Normalise investment numeric columns
+if not df_inv.empty:
+    df_inv = df_inv.copy()
+    for col in ["principal", "current_value", "expected_rate", "wht"]:
+        df_inv[col] = to_float_series(df_inv, col)
+    inv_type = df_inv["type"].astype(str) if "type" in df_inv.columns else pd.Series("", index=df_inv.index)
+    inv_status = df_inv["status"].astype(str) if "status" in df_inv.columns else pd.Series("Active", index=df_inv.index)
+    bank_df = df_inv[inv_type == "Bank account"]
+    held_df = df_inv[(inv_type != "Bank account") & (inv_status != "Closed")]
+    income = float((held_df["principal"] * held_df["expected_rate"] / 100.0 * (1.0 - held_df["wht"] / 100.0)).sum())
+    invested_total = float(held_df["principal"].sum())
+    held_val_total = float(held_df["current_value"].sum())
+    bank_total = float(bank_df["current_value"].sum())
+else:
+    bank_df = pd.DataFrame()
+    held_df = pd.DataFrame()
+    income = invested_total = held_val_total = bank_total = 0.0
+
+if not df_accounts.empty:
+    bank_total += float(to_float_series(df_accounts, "current_balance").sum())
+
+# Filter live transactions (not voided)
+if not df_tx.empty:
+    df_tx = df_tx.copy()
+    df_tx["amount_num"] = to_float_series(df_tx, "amount")
+    df_tx["date_parsed"] = pd.to_datetime(df_tx.get("date", ""), errors="coerce")
+    if "void_reason" in df_tx.columns:
+        live = df_tx[df_tx["void_reason"].astype(str).str.strip() == ""]
+    else:
+        live = df_tx
+    if "kind" in live.columns:
+        exp_mask = live["kind"].astype(str).str.lower() == "expense"
+        year_mask = live["date_parsed"].dt.year == year
+        spent = float(live.loc[exp_mask & year_mask, "amount_num"].sum())
+    else:
+        spent = 0.0
+else:
+    live = pd.DataFrame()
+    spent = 0.0
 
 tabs = st.tabs(["Dashboard", "Members"] + (["Record", "Verify", "Investments"] if officer else []))
+
 with tabs[0]:
-    bank = inv[inv.type == "Bank account"]
-    held = inv[(inv.type != "Bank account") & (inv.status != "Closed")]
-    income = (held.invested * held.rate / 100 * (1 - held.wht / 100)).sum()
-    spent = sum(r.amount for r in live.itertuples() if r.kind == "Expense" and r.tx_date.year == year)
     a, b, c, d = st.columns(4)
-    a.metric("Invested (KES)", f"{held.invested.sum():,.0f}")
-    b.metric("Current value", f"{held.current_value.sum():,.0f}")
-    c.metric("In bank accounts", f"{bank.current_value.sum():,.0f}")
+    a.metric("Invested (KES)", f"{invested_total:,.0f}")
+    b.metric("Current value", f"{held_val_total:,.0f}")
+    c.metric("In bank accounts", f"{bank_total:,.0f}")
     d.metric(f"Expected {year}, after expenses", f"{income - spent:,.0f}")
+
     st.subheader("Where the money is")
-    st.bar_chart(held.groupby("institution").invested.sum())
-    st.dataframe(inv[["name","type","institution","invested","current_value","rate","status","as_at","note"]],
-                 hide_index=True, use_container_width=True)
+    if not held_df.empty and "institution" in held_df.columns:
+        st.bar_chart(held_df.groupby("institution")["principal"].sum())
+    if not df_inv.empty:
+        st.dataframe(df_inv, hide_index=True, use_container_width=True)
+    else:
+        st.info("No investments seeded yet. Add your 10 rows to the 'investments' tab in Google Sheets.")
     st.caption("Expected income is a full-year estimate at today's amounts and rates, not a promise.")
 
 with tabs[1]:
+    member_names = sorted(df_members["full_name"].astype(str).unique().tolist()) if (not df_members.empty and "full_name" in df_members.columns) else []
     rows, weights = [], {}
-    for r in live.itertuples():
-        if r.kind == "Contribution" and r.tx_date.year <= year:
-            months = 12 if r.tx_date.year < year else 13 - r.tx_date.month
-            weights[r.member_id] = weights.get(r.member_id, 0) + r.amount * months
-    total = sum(weights.values())
-    for i, n in names.items():
-        mine = [r for r in live.itertuples() if r.kind == "Contribution" and r.member_id == i]
-        share = weights.get(i, 0) / total if total else 0
-        rows.append({"Member": n, "Paid": sum(r.amount for r in mine),
-            "This month": sum(r.amount for r in mine if (r.tx_date.year, r.tx_date.month) == (year, dt.date.today().month)),
-            "Share %": round(share * 100, 1), "Expected return": round(share * (income - spent))})
+    if not live.empty and "kind" in live.columns:
+        contrib_live = live[live["kind"].astype(str).str.lower().isin(["contribution", ""])]
+        for r in contrib_live.itertuples():
+            dt_val = getattr(r, "date_parsed", pd.NaT)
+            if pd.notna(dt_val) and dt_val.year <= year:
+                months_w = 12 if dt_val.year < year else 13 - dt_val.month
+                m_name = str(getattr(r, "member_name", "")).strip()
+                weights[m_name] = weights.get(m_name, 0.0) + float(getattr(r, "amount_num", 0.0)) * months_w
+    total_w = sum(weights.values())
+    for m_name in member_names:
+        if not live.empty and "member_name" in live.columns:
+            mine = live[live["member_name"].astype(str).str.strip() == m_name]
+            paid = float(mine["amount_num"].sum())
+            this_mo = float(mine.loc[(mine["date_parsed"].dt.year == year) & (mine["date_parsed"].dt.month == month_now), "amount_num"].sum())
+        else:
+            paid = this_mo = 0.0
+        share = weights.get(m_name, 0.0) / total_w if total_w else 0.0
+        rows.append({
+            "Member": m_name,
+            "Paid": paid,
+            "This month": this_mo,
+            "Share %": round(share * 100, 1),
+            "Expected return": round(share * (income - spent)),
+        })
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
 
 if officer:
     with tabs[2]:
-        with st.form("member", clear_on_submit=True):
+        with st.form("add_member_form", clear_on_submit=True):
             n = st.text_input("New member name")
+            m_email = st.text_input("Member email (optional)")
             if st.form_submit_button("Add member") and n.strip():
-                run("insert into members(name) values(:n) on conflict do nothing", n=n.strip()); st.rerun()
-        with st.form("tx", clear_on_submit=True):
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                append_row(
+                    storage_cfg,
+                    "members",
+                    [f"MEM-{stamp}", n.strip(), m_email.strip().lower(), "Member", datetime.now().strftime("%Y-%m-%d"), "Active"],
+                )
+                st.cache_data.clear()
+                st.success(f"Added {n.strip()}.")
+                st.rerun()
+
+        member_choices = sorted(df_members["full_name"].astype(str).unique().tolist()) if (not df_members.empty and "full_name" in df_members.columns) else []
+        with st.form("tx_form", clear_on_submit=True):
             kind = st.selectbox("Type", ["Contribution", "Expense", "Loan repayment", "Rent"])
-            who = st.selectbox("Member", [None] + list(names), format_func=lambda i: names.get(i, "None"))
-            day, amt = st.date_input("Date"), st.number_input("Amount (KES)", min_value=0.0)
-            ref, note = st.text_input("M-Pesa or bank code").strip().upper(), st.text_input("Comment")
+            who = st.selectbox("Member", [""] + member_choices)
+            day = st.date_input("Date")
+            amt = st.number_input("Amount (KES)", min_value=0.0, step=500.0)
+            channel = st.selectbox("Channel", ["M-Pesa", "KCB", "SBM", "Stima SACCO", "Loop Paybill"])
+            ref = st.text_input("M-Pesa or bank code").strip().upper()
+            note = st.text_input("Comment")
             if st.form_submit_button("Save transaction"):
-                if not ref or amt <= 0 or (kind == "Contribution" and who is None):
-                    st.error("Enter a code and amount, and a member for contributions.")
+                if not ref or amt <= 0 or (kind == "Contribution" and not who):
+                    st.error("Enter a code and amount, and select a member for contributions.")
+                elif has_live_reference(df_tx, ref):
+                    st.error("Not saved. This transaction code is already recorded and not voided.")
                 else:
-                    try:
-                        run("insert into tx(kind,member_id,tx_date,amount,ref,comment,created_by) values(:k,:m,:d,:a,:r,:c,:e)",
-                            k=kind, m=who, d=day, a=amt, r=ref, c=note, e=email)
-                        st.rerun()
-                    except sa.exc.DBAPIError:
-                        st.error("Not saved. Check that this code isn't already recorded.")
-        with st.form("file", clear_on_submit=True):
-            src = st.selectbox("Statement from", ["M-Pesa","KCB","SBM","Stima SACCO","CIC","APA"])
-            month = st.text_input("Month (YYYY-MM)")
-            f, note = st.file_uploader("File", type=["pdf","csv"]), st.text_input("Comment on this upload")
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                    append_row(
+                        storage_cfg,
+                        "contributions",
+                        [
+                            f"TX-{stamp}",
+                            day.strftime("%Y-%m-%d"),
+                            kind,
+                            who,
+                            amt,
+                            channel,
+                            ref,
+                            day.strftime("%Y-%m"),
+                            note,
+                            "Unverified",
+                            "",
+                            email,
+                        ],
+                    )
+                    st.cache_data.clear()
+                    st.success("Transaction saved to Google Sheets.")
+                    st.rerun()
+
+        with st.form("file_form", clear_on_submit=True):
+            src = st.selectbox("Statement from", ["M-Pesa", "KCB", "SBM", "Stima SACCO", "CIC", "APA"])
+            month = st.text_input("Month (YYYY-MM)", value=datetime.now().strftime("%Y-%m"))
+            f = st.file_uploader("File", type=["pdf", "csv"])
+            note = st.text_input("Comment on this upload")
             if st.form_submit_button("Upload statement") and f and month and note:
-                run("insert into statements(source,month,filename,data,comment,uploaded_by) values(:s,:m,:f,:d,:c,:e)",
-                    s=src, m=month, f=f.name, d=f.getvalue(), c=note, e=email); st.rerun()
-        files = q("select id,month,source,filename,comment,uploaded_by from statements order by month desc")
-        if not files.empty:
-            st.dataframe(files, hide_index=True)
-            pick = st.selectbox("Open a statement", files.id, format_func=lambda i: files.set_index("id").filename[i])
-            got = q("select filename,data from statements where id=:i", i=int(pick)).iloc[0]
-            st.download_button("Download", bytes(got.data), got.filename)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                safe_name = f"{month}_{src.replace(' ', '_')}_{stamp}_{f.name}"
+                mime = "text/csv" if f.name.lower().endswith(".csv") else "application/pdf"
+                created = push_file_to_drive(storage_cfg, safe_name, f.getvalue(), mime)
+                append_row(
+                    storage_cfg,
+                    "verifications",
+                    [f"VER-{stamp}", month, src, safe_name, created.get("webViewLink", ""), email, stamp, note],
+                )
+                st.cache_data.clear()
+                st.success(f"Uploaded to Drive Vault: {created.get('name')}")
+                st.rerun()
+
+        if not df_ver.empty:
+            st.subheader("Uploaded Statements")
+            st.dataframe(df_ver, hide_index=True, use_container_width=True)
 
     with tabs[3]:
         bankcsv = st.file_uploader("Bank statement (CSV)", type="csv")
         if bankcsv and st.button("Check records"):
             lines = list(csv.reader(io.StringIO(bankcsv.getvalue().decode("utf-8-sig", "replace"))))
-            def num(x):
-                try: return float(x.replace(",", "").replace("KES", "").strip())
-                except ValueError: return None
+
+            def _num(x):
+                try:
+                    return float(str(x).replace(",", "").replace("KES", "").strip())
+                except ValueError:
+                    return None
+
+            updated_count = 0
             for r in live.itertuples():
-                hits = [l for l in lines if r.ref in re.split(r"[^A-Z0-9]+", " ".join(l).upper())]
+                ref_val = str(getattr(r, "reference", "")).strip().upper()
+                amt_val = float(getattr(r, "amount_num", 0.0))
+                tx_id = str(getattr(r, "tx_id", "")).strip()
+                if not ref_val or not tx_id:
+                    continue
+                hits = [l for l in lines if ref_val in re.split(r"[^A-Z0-9]+", " ".join(l).upper())]
                 if hits:
-                    ok = any(num(x) == r.amount for l in hits for x in l)
-                    run("update tx set status=:s where id=:i", s="Verified" if ok else "Amount mismatch", i=r.id)
+                    ok = any(_num(x) == amt_val for l in hits for x in l)
+                    status_val = "Verified" if ok else "Amount mismatch"
+                    if update_cell_by_id(storage_cfg, "contributions", "tx_id", tx_id, "verified", status_val):
+                        updated_count += 1
+            st.cache_data.clear()
+            st.success(f"Checked records. Updated {updated_count} row(s).")
             st.rerun()
-        st.dataframe(tx, hide_index=True)
-        if not live.empty:
-            with st.form("void", clear_on_submit=True):
-                i = st.selectbox("Void a record (id)", live.id)
+
+        st.dataframe(df_tx, hide_index=True, use_container_width=True)
+
+        if not live.empty and "tx_id" in live.columns:
+            with st.form("void_form", clear_on_submit=True):
+                tx_pick = st.selectbox("Void a record (tx_id)", live["tx_id"].astype(str).tolist())
                 why = st.text_input("Reason")
-                if st.form_submit_button("Void record") and why:
-                    run("update tx set void_reason=:w where id=:i", w=f"{why} ({email})", i=int(i)); st.rerun()
+                if st.form_submit_button("Void record") and why.strip():
+                    update_cell_by_id(
+                        storage_cfg,
+                        "contributions",
+                        "tx_id",
+                        tx_pick,
+                        "void_reason",
+                        f"{why.strip()} ({email})",
+                    )
+                    st.cache_data.clear()
+                    st.success(f"Voided {tx_pick}.")
+                    st.rerun()
 
     with tabs[4]:
-        pick = st.selectbox("Investment", ["New"] + inv.name.tolist())
-        old = inv[inv.name == pick].iloc[0] if pick != "New" else {}
-        types = ["Bank account","SACCO","Money market","Fixed income","Rental","Loan","Other"]
-        states = ["Active","Matured","Overdue","Closed"]
-        with st.form("inv"):
-            name = st.text_input("Name", "" if pick == "New" else pick, disabled=pick != "New", key="n"+pick)
-            typ = st.selectbox("Type", types, types.index(old.get("type", "Other")), key="t"+pick)
-            place = st.text_input("Institution", old.get("institution") or "", key="p"+pick)
-            vals = [st.number_input(l, value=float(old.get(k, 0)), min_value=0.0, key=k+pick) for k, l in
-                    [("invested","Invested"),("current_value","Current value or balance"),("rate","Yearly rate %"),("wht","Tax %")]]
-            status = st.selectbox("Status", states, states.index(old.get("status", "Active")), key="s"+pick)
-            day = st.date_input("Figures as at", key="d"+pick)
-            note = st.text_input("Note", old.get("note") or "", key="o"+pick)
-            if st.form_submit_button("Save investment") and name:
-                run("""insert into investments values(:n,:t,:p,:a,:b,:r,:w,:s,:d,:o)
-                  on conflict(name) do update set type=:t,institution=:p,invested=:a,current_value=:b,
-                  rate=:r,wht=:w,status=:s,as_at=:d,note=:o""",
-                  n=name,t=typ,p=place,a=vals[0],b=vals[1],r=vals[2],w=vals[3],s=status,d=day,o=note); st.rerun()
+        with st.form("inv_form", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            name = c1.text_input("Name")
+            typ = c2.selectbox("Type", ["Bank account", "SACCO", "Money market", "Fixed income", "Rental", "Loan", "Other"])
+            place = c3.text_input("Institution")
+            c4, c5, c6, c7 = st.columns(4)
+            principal = c4.number_input("Invested / Principal (KES)", min_value=0.0, step=1000.0)
+            curr_val = c5.number_input("Current value / balance", min_value=0.0, step=1000.0)
+            rate = c6.number_input("Yearly rate %", min_value=0.0, step=0.1)
+            wht = c7.number_input("Tax / WHT %", min_value=0.0, step=0.5)
+            status = st.selectbox("Status", ["Active", "Matured", "Overdue", "Closed"])
+            day = st.date_input("Figures as at")
+            note = st.text_input("Note")
+            if st.form_submit_button("Add investment snapshot") and name.strip():
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                append_row(
+                    storage_cfg,
+                    "investments",
+                    [f"INV-{stamp}", name.strip(), typ, place.strip(), principal, curr_val, rate, wht, "", "", status, day.strftime("%Y-%m-%d"), note],
+                )
+                st.cache_data.clear()
+                st.success("Investment snapshot added.")
+                st.rerun()
