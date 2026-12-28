@@ -90,7 +90,7 @@ def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
 
 def _build_credentials(storage_cfg: dict[str, Any]) -> Credentials:
     info = {k: storage_cfg[k] for k in SERVICE_ACCOUNT_FIELDS if storage_cfg.get(k)}
-    if "universe_domain" in storage_cfg and storage_cfg.get("universe_domain"):
+    if storage_cfg.get("universe_domain"):
         info["universe_domain"] = storage_cfg["universe_domain"]
 
     missing = [k for k in ("type", "private_key", "client_email", "token_uri") if not info.get(k)]
@@ -147,3 +147,55 @@ def update_cell_by_id(
     target_col: str,
     new_value: Any,
 ) -> bool:
+    ws = _get_worksheet(storage_cfg, tab_name)
+    rows = ws.get_all_values()
+    if not rows:
+        return False
+    headers = [h.strip() for h in rows[0]]
+    if id_col not in headers or target_col not in headers:
+        return False
+
+    id_idx = headers.index(id_col)
+    tgt_idx = headers.index(target_col) + 1
+
+    for r_idx, row in enumerate(rows[1:], start=2):
+        if len(row) > id_idx and str(row[id_idx]).strip() == str(id_value).strip():
+            ws.update_cell(r_idx, tgt_idx, "" if new_value is None else new_value)
+            return True
+    return False
+
+
+def has_live_reference(df_contributions: pd.DataFrame, ref: str) -> bool:
+    if df_contributions.empty or "reference" not in df_contributions.columns:
+        return False
+    target = ref.strip().upper()
+    if not target:
+        return False
+    refs = df_contributions["reference"].astype(str).str.strip().str.upper()
+    if "void_reason" in df_contributions.columns:
+        voids = df_contributions["void_reason"].astype(str).str.strip()
+        live_mask = (refs == target) & (voids == "")
+    else:
+        live_mask = refs == target
+    return bool(live_mask.any())
+
+
+def push_file_to_drive(
+    storage_cfg: dict[str, Any],
+    file_name: str,
+    file_bytes: bytes,
+    mime_type: str,
+) -> dict[str, Any]:
+    folder_id = str(storage_cfg.get("folder_id", "")).strip()
+    if not folder_id:
+        raise ValueError("Missing folder_id in [gcp_storage] / [storage] secrets.")
+
+    service = _drive_service(storage_cfg)
+    metadata = {"name": file_name, "parents": [folder_id]}
+    media = MediaInMemoryUpload(file_bytes, mimetype=mime_type, resumable=False)
+
+    return (
+        service.files()
+        .create(body=metadata, media_body=media, fields="id, name, webViewLink")
+        .execute()
+    )
