@@ -4,6 +4,13 @@ from google.cloud.sql.connector import Connector
 from google.oauth2 import service_account
 
 st.set_page_config(page_title="Millenia Chama", layout="wide")
+try:
+    missing = [k for k in ["auth", "access", "db", "gcp"] if k not in st.secrets]
+except Exception:
+    missing = ["auth", "access", "db", "gcp"]
+if missing:
+    st.error("Setup incomplete. Add these sections in the app's Secrets: " + ", ".join(missing))
+    st.stop()
 if not st.user.is_logged_in:
     st.title("Millenia Chama")
     st.button("Sign in with Google", on_click=st.login)
