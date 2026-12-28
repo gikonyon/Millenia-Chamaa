@@ -1,6 +1,7 @@
 import csv
 import datetime as dt
 import io
+import json
 import re
 from datetime import datetime, timezone
 
@@ -10,6 +11,7 @@ import streamlit as st
 from storage import (
     append_row,
     has_live_reference,
+    normalize_storage_config,
     push_file_to_drive,
     read_tab,
     update_cell_by_id,
@@ -18,9 +20,13 @@ from storage import (
 st.set_page_config(page_title="Millenia Chama", layout="wide")
 
 try:
-    missing = [k for k in ["auth", "access", "storage"] if k not in st.secrets]
+    secret_keys = set(st.secrets.keys())
 except Exception:
-    missing = ["auth", "access", "storage"]
+    secret_keys = set()
+
+missing = [k for k in ["auth", "access"] if k not in secret_keys]
+if not ({"gcp_storage", "storage"} & secret_keys):
+    missing.append("gcp_storage")
 
 if missing:
     st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
@@ -43,38 +49,19 @@ if email not in officers + viewers or not st.user.get("email_verified", True):
     st.stop()
 
 officer = email in officers
-storage_cfg = dict(st.secrets["storage"])
+storage_cfg = normalize_storage_config(st.secrets)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
-def _load_tab_cached(
-    spreadsheet_id: str,
-    folder_id: str,
-    client_id: str,
-    client_secret: str,
-    refresh_token: str,
-    tab_name: str,
-) -> pd.DataFrame:
-    cfg = {
-        "spreadsheet_id": spreadsheet_id,
-        "folder_id": folder_id,
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "refresh_token": refresh_token,
-    }
+def _load_tab_cached(storage_json: str, tab_name: str) -> pd.DataFrame:
+    cfg = json.loads(storage_json)
     return read_tab(cfg, tab_name)
 
 
 def load_safe(tab: str) -> pd.DataFrame:
     try:
-        return _load_tab_cached(
-            str(storage_cfg.get("spreadsheet_id", "")),
-            str(storage_cfg.get("folder_id", "")),
-            str(storage_cfg.get("client_id", "")),
-            str(storage_cfg.get("client_secret", "")),
-            str(storage_cfg.get("refresh_token", "")),
-            tab,
-        )
+        payload = json.dumps(storage_cfg, sort_keys=True)
+        return _load_tab_cached(payload, tab)
     except Exception as exc:
         st.warning(f"Could not read '{tab}' tab: {exc}")
         return pd.DataFrame()
@@ -83,7 +70,13 @@ def load_safe(tab: str) -> pd.DataFrame:
 def to_float_series(df: pd.DataFrame, col: str) -> pd.Series:
     if df.empty or col not in df.columns:
         return pd.Series(dtype=float)
-    cleaned = df[col].astype(str).str.replace(",", "", regex=False).str.replace("KES", "", regex=False).str.strip()
+    cleaned = (
+        df[col]
+        .astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("KES", "", regex=False)
+        .str.strip()
+    )
     return pd.to_numeric(cleaned, errors="coerce").fillna(0.0)
 
 
@@ -96,7 +89,6 @@ df_ver = load_safe("verifications")
 year = dt.date.today().year
 month_now = dt.date.today().month
 
-# Normalise investment numeric columns
 if not df_inv.empty:
     df_inv = df_inv.copy()
     for col in ["principal", "current_value", "expected_rate", "wht"]:
@@ -117,7 +109,6 @@ else:
 if not df_accounts.empty:
     bank_total += float(to_float_series(df_accounts, "current_balance").sum())
 
-# Filter live transactions (not voided)
 if not df_tx.empty:
     df_tx = df_tx.copy()
     df_tx["amount_num"] = to_float_series(df_tx, "amount")
@@ -149,13 +140,17 @@ with tabs[0]:
     if not held_df.empty and "institution" in held_df.columns:
         st.bar_chart(held_df.groupby("institution")["principal"].sum())
     if not df_inv.empty:
-        st.dataframe(df_inv, hide_index=True, use_container_width=True)
+        st.dataframe(df_inv, hide_index=True, width="stretch")
     else:
         st.info("No investments seeded yet. Add your 10 rows to the 'investments' tab in Google Sheets.")
     st.caption("Expected income is a full-year estimate at today's amounts and rates, not a promise.")
 
 with tabs[1]:
-    member_names = sorted(df_members["full_name"].astype(str).unique().tolist()) if (not df_members.empty and "full_name" in df_members.columns) else []
+    member_names = (
+        sorted(df_members["full_name"].astype(str).unique().tolist())
+        if (not df_members.empty and "full_name" in df_members.columns)
+        else []
+    )
     rows, weights = [], {}
     if not live.empty and "kind" in live.columns:
         contrib_live = live[live["kind"].astype(str).str.lower().isin(["contribution", ""])]
@@ -170,18 +165,25 @@ with tabs[1]:
         if not live.empty and "member_name" in live.columns:
             mine = live[live["member_name"].astype(str).str.strip() == m_name]
             paid = float(mine["amount_num"].sum())
-            this_mo = float(mine.loc[(mine["date_parsed"].dt.year == year) & (mine["date_parsed"].dt.month == month_now), "amount_num"].sum())
+            this_mo = float(
+                mine.loc[
+                    (mine["date_parsed"].dt.year == year) & (mine["date_parsed"].dt.month == month_now),
+                    "amount_num",
+                ].sum()
+            )
         else:
             paid = this_mo = 0.0
         share = weights.get(m_name, 0.0) / total_w if total_w else 0.0
-        rows.append({
-            "Member": m_name,
-            "Paid": paid,
-            "This month": this_mo,
-            "Share %": round(share * 100, 1),
-            "Expected return": round(share * (income - spent)),
-        })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        rows.append(
+            {
+                "Member": m_name,
+                "Paid": paid,
+                "This month": this_mo,
+                "Share %": round(share * 100, 1),
+                "Expected return": round(share * (income - spent)),
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 if officer:
     with tabs[2]:
@@ -199,7 +201,11 @@ if officer:
                 st.success(f"Added {n.strip()}.")
                 st.rerun()
 
-        member_choices = sorted(df_members["full_name"].astype(str).unique().tolist()) if (not df_members.empty and "full_name" in df_members.columns) else []
+        member_choices = (
+            sorted(df_members["full_name"].astype(str).unique().tolist())
+            if (not df_members.empty and "full_name" in df_members.columns)
+            else []
+        )
         with st.form("tx_form", clear_on_submit=True):
             kind = st.selectbox("Type", ["Contribution", "Expense", "Loan repayment", "Rent"])
             who = st.selectbox("Member", [""] + member_choices)
@@ -258,7 +264,7 @@ if officer:
 
         if not df_ver.empty:
             st.subheader("Uploaded Statements")
-            st.dataframe(df_ver, hide_index=True, use_container_width=True)
+            st.dataframe(df_ver, hide_index=True, width="stretch")
 
     with tabs[3]:
         bankcsv = st.file_uploader("Bank statement (CSV)", type="csv")
@@ -288,7 +294,7 @@ if officer:
             st.success(f"Checked records. Updated {updated_count} row(s).")
             st.rerun()
 
-        st.dataframe(df_tx, hide_index=True, use_container_width=True)
+        st.dataframe(df_tx, hide_index=True, width="stretch")
 
         if not live.empty and "tx_id" in live.columns:
             with st.form("void_form", clear_on_submit=True):
