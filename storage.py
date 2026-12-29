@@ -54,7 +54,6 @@ EMPTY_DB: dict[str, list[dict[str, Any]]] = {k: [] for k in EXPECTED_HEADERS}
 
 
 def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
-    """Normalize [github_storage] into a storage config dict."""
     if secrets_obj is None:
         return {}
     if "github_storage" in secrets_obj:
@@ -215,3 +214,10 @@ def push_file_to_drive(
         url,
         token,
         {"message": f"Upload statement {file_name}", "content": encoded, "branch": branch},
+    )
+    content = res.get("content", {})
+    return {
+        "id": content.get("sha", ""),
+        "name": file_name,
+        "webViewLink": content.get("html_url", ""),
+    }
