@@ -55,6 +55,8 @@ EMPTY_DB: dict[str, list[dict[str, Any]]] = {k: [] for k in EXPECTED_HEADERS}
 
 def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
     """Normalize [github_storage] into a storage config dict."""
+    if secrets_obj is None:
+        return {}
     if "github_storage" in secrets_obj:
         return dict(secrets_obj["github_storage"])
     return {}
@@ -98,7 +100,7 @@ def _load_db(cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str 
             return {k: list(v) for k, v in EMPTY_DB.items()}, None
         raise
 
-    raw = base64.b64decode(doc["content"]).decode("utf-8")
+    raw = base64.b64decode(doc.get("content", "")).decode("utf-8")
     parsed = json.loads(raw) if raw.strip() else {}
     db = {k: list(parsed.get(k, [])) for k in EXPECTED_HEADERS}
     return db, doc.get("sha")
@@ -170,4 +172,36 @@ def has_live_reference(df_contributions: pd.DataFrame, ref: str) -> bool:
     target = ref.strip().upper()
     if not target:
         return False
-    refs =
+    refs = df_contributions["reference"].astype(str).str.strip().str.upper()
+    if "void_reason" in df_contributions.columns:
+        voids = df_contributions["void_reason"].astype(str).str.strip()
+        live_mask = (refs == target) & (voids == "")
+    else:
+        live_mask = refs == target
+    return bool(live_mask.any())
+
+
+def push_file_to_drive(
+    storage_cfg: dict[str, Any],
+    file_name: str,
+    file_bytes: bytes,
+    mime_type: str,
+) -> dict[str, Any]:
+    repo = str(storage_cfg["repo"]).strip()
+    branch = str(storage_cfg.get("branch", "main")).strip()
+    token = str(storage_cfg["token"]).strip()
+    vault_path = f"vault/{file_name}"
+    url = f"https://api.github.com/repos/{repo}/contents/{vault_path}"
+    encoded = base64.b64encode(file_bytes).decode("ascii")
+    res = _api_request(
+        "PUT",
+        url,
+        token,
+        {"message": f"Upload statement {file_name}", "content": encoded, "branch": branch},
+    )
+    content = res.get("content", {})
+    return {
+        "id": content.get("sha", ""),
+        "name": file_name,
+        "webViewLink": content.get("html_url", ""),
+    }
