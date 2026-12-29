@@ -54,10 +54,15 @@ EMPTY_DB: dict[str, list[dict[str, Any]]] = {k: [] for k in EXPECTED_HEADERS}
 
 
 def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
+    """Normalize [github_storage] into a storage config dict."""
     if secrets_obj is None:
         return {}
     if "github_storage" in secrets_obj:
-        return dict(secrets_obj["github_storage"])
+        cfg = dict(secrets_obj["github_storage"])
+        for key in ("repo", "branch", "path", "token"):
+            if key in cfg and cfg[key] is not None:
+                cfg[key] = str(cfg[key]).strip()
+        return cfg
     return {}
 
 
@@ -76,8 +81,9 @@ def _api_request(
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "millenia-chama-app",
     }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    clean_token = str(token or "").strip()
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -91,10 +97,12 @@ def _api_request(
 def _load_db(cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str | None]:
     repo = str(cfg.get("repo", "")).strip()
     path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
-    branch = str(cfg.get("branch", "main")).strip()
+    branch = str(cfg.get("branch", "main")).strip() or "main"
     token = str(cfg.get("token", "")).strip()
     if not repo:
         raise ValueError("Missing repo in [github_storage].")
+    if not token:
+        raise ValueError("Missing token in [github_storage].")
 
     url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}"
     try:
@@ -118,7 +126,7 @@ def _save_db(
 ) -> None:
     repo = str(cfg.get("repo", "")).strip()
     path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
-    branch = str(cfg.get("branch", "main")).strip()
+    branch = str(cfg.get("branch", "main")).strip() or "main"
     token = str(cfg.get("token", "")).strip()
     if not (repo and token):
         raise PermissionError("GitHub write token missing in [github_storage].")
@@ -194,7 +202,7 @@ def push_file_to_drive(
     mime_type: str,
 ) -> dict[str, Any]:
     repo = str(storage_cfg.get("repo", "")).strip()
-    branch = str(storage_cfg.get("branch", "main")).strip()
+    branch = str(storage_cfg.get("branch", "main")).strip() or "main"
     token = str(storage_cfg.get("token", "")).strip()
     if not (repo and token):
         raise PermissionError("GitHub write token missing in [github_storage].")
@@ -207,10 +215,3 @@ def push_file_to_drive(
         url,
         token,
         {"message": f"Upload statement {file_name}", "content": encoded, "branch": branch},
-    )
-    content = res.get("content", {})
-    return {
-        "id": content.get("sha", ""),
-        "name": file_name,
-        "webViewLink": content.get("html_url", ""),
-    }
