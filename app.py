@@ -1,6 +1,6 @@
 import csv
 import datetime as dt
-import hashlib
+import hmac
 import io
 import json
 import re
@@ -12,6 +12,7 @@ import streamlit as st
 from storage import (
     append_row,
     has_live_reference,
+    is_writable,
     normalize_storage_config,
     push_file_to_drive,
     read_tab,
@@ -25,96 +26,73 @@ try:
 except Exception:
     secret_keys = set()
 
-missing = [k for k in ["auth", "access", "github_storage"] if k not in secret_keys]
+missing = [k for k in ["access", "github_storage"] if k not in secret_keys]
 if missing:
     st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
     st.stop()
 
-auth_cfg = dict(st.secrets["auth"])
 access_cfg = dict(st.secrets["access"])
-officers = [str(e).strip().lower() for e in access_cfg.get("officers", [])]
-viewers = [str(e).strip().lower() for e in access_cfg.get("members", [])]
+officers = [str(e).strip().lower() for e in access_cfg.get("officers", []) if str(e).strip()]
+viewers = [str(e).strip().lower() for e in access_cfg.get("members", []) if str(e).strip()]
+officer_pin = str(access_cfg.get("officer_pin", "")).strip()
+member_pin = str(access_cfg.get("member_pin", "")).strip()
 
-qp = st.query_params
-if "error" in qp:
-    st.error(f"Google sign-in failed ({qp.get('error')}): {qp.get('error_description', '')}")
-    if st.button("Clear OAuth error"):
-        st.query_params.clear()
-        st.rerun()
+if not officer_pin:
+    st.error("Set `officer_pin` under `[access]` in Streamlit Secrets.")
     st.stop()
 
-oauth_logged_in = hasattr(st, "user") and bool(getattr(st.user, "is_logged_in", False))
-oauth_email = str(getattr(st.user, "email", "")).strip().lower() if oauth_logged_in else ""
-oauth_verified = bool(getattr(st.user, "email_verified", True)) if oauth_logged_in else False
+if "session_user" not in st.session_state:
+    st.session_state["session_user"] = None
 
-# Optional fallback unlock if Google OAuth keeps bouncing back on /oauth2callback.
-fallback_code = str(access_cfg.get("fallback_officer_code", "")).strip()
-fallback_email = str(access_cfg.get("fallback_officer_email", officers[0] if officers else "gikonyo82@gmail.com")).strip().lower()
 
-if "manual_auth_email" not in st.session_state:
-    st.session_state["manual_auth_email"] = ""
+def _pin_matches(provided: str, expected: str) -> bool:
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.strip(), expected.strip())
 
-if oauth_logged_in and oauth_email:
-    active_email = oauth_email
-    email_verified = oauth_verified
-    auth_mode = "google"
-elif st.session_state["manual_auth_email"]:
-    active_email = st.session_state["manual_auth_email"]
-    email_verified = True
-    auth_mode = "fallback"
-else:
-    active_email = ""
-    email_verified = False
-    auth_mode = "none"
 
-if not active_email:
+session_user = st.session_state["session_user"]
+
+if not session_user:
     st.title("Millenia Chama")
-    st.caption("Sign in with your approved Google account to view the chama ledger.")
-    st.button("Sign in with Google", on_click=st.login, type="primary")
+    st.caption("Sign in with your approved email and chama access code.")
+    with st.form("pin_login_form"):
+        login_email = st.text_input("Email address").strip().lower()
+        role_choice = st.selectbox("Role", ["Officer", "Member"])
+        pin = st.text_input("Access code", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
 
-    if "code" in qp or "state" in qp:
-        st.warning(
-            "Google returned to the app, but no session cookie was created. "
-            "Check that `redirect_uri` in Secrets matches Google Cloud Console "
-            "(`.../oauth2callback`), `client_secret` is active, and `Authlib` is installed."
-        )
-        with st.expander("Auth config check (non-secret)"):
-            st.write(
-                {
-                    "redirect_uri": auth_cfg.get("redirect_uri", ""),
-                    "client_id_present": bool(str(auth_cfg.get("client_id", "")).strip()),
-                    "client_secret_present": bool(str(auth_cfg.get("client_secret", "")).strip()),
-                    "cookie_secret_present": bool(str(auth_cfg.get("cookie_secret", "")).strip()),
-                    "query_params_present": list(qp.keys()),
-                }
-            )
-
-    if fallback_code:
-        with st.expander("Temporary officer access (while OAuth callback is fixed)"):
-            entered_code = st.text_input("Officer access code", type="password")
-            if st.button("Unlock ledger"):
-                if hashlib.sha256(entered_code.encode()).hexdigest() == hashlib.sha256(fallback_code.encode()).hexdigest() and entered_code == fallback_code:
-                    st.session_state["manual_auth_email"] = fallback_email
-                    st.rerun()
-                else:
-                    st.error("Invalid access code.")
+    if submitted:
+        allowed_officers = not officers or login_email in officers
+        allowed_members = login_email in officers + viewers
+        if role_choice == "Officer":
+            if allowed_officers and _pin_matches(pin, officer_pin) and login_email:
+                st.session_state["session_user"] = {"email": login_email, "role": "officer"}
+                st.rerun()
+            else:
+                st.error("Invalid officer email or access code.")
+        else:
+            effective_member_pin = member_pin or officer_pin
+            if allowed_members and _pin_matches(pin, effective_member_pin) and login_email:
+                role = "officer" if login_email in officers else "member"
+                st.session_state["session_user"] = {"email": login_email, "role": role}
+                st.rerun()
+            else:
+                st.error("Invalid member email or access code.")
     st.stop()
+
+active_email = str(session_user["email"]).strip().lower()
+officer = session_user["role"] == "officer"
+storage_cfg = normalize_storage_config(st.secrets)
+can_write = is_writable(storage_cfg)
 
 st.sidebar.markdown(f"**Signed in:** {active_email}")
-st.sidebar.caption(f"Auth mode: {auth_mode}")
-if auth_mode == "google":
-    st.sidebar.button("Sign out", on_click=st.logout)
-else:
-    if st.sidebar.button("Sign out"):
-        st.session_state["manual_auth_email"] = ""
-        st.rerun()
-
-if active_email not in officers + viewers or not email_verified:
-    st.error("This account has no access. Ask a chama official to add it.")
-    st.stop()
-
-officer = active_email in officers
-storage_cfg = normalize_storage_config(st.secrets)
+st.sidebar.caption(f"Role: {'Officer' if officer else 'Member'}")
+if not can_write:
+    st.sidebar.warning("Read-only mode: add `token` in `[github_storage]` to save edits.")
+if st.sidebar.button("Sign out"):
+    st.session_state["session_user"] = None
+    st.rerun()
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -257,7 +235,7 @@ if officer:
         with st.form("add_member_form", clear_on_submit=True):
             n = st.text_input("New member name")
             m_email = st.text_input("Member email (optional)")
-            if st.form_submit_button("Add member") and n.strip():
+            if st.form_submit_button("Add member", disabled=not can_write) and n.strip():
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
                 append_row(
                     storage_cfg,
@@ -288,7 +266,7 @@ if officer:
             channel = st.selectbox("Channel", ["M-Pesa", "KCB", "SBM", "Stima SACCO", "Loop Paybill"])
             ref = st.text_input("M-Pesa or bank code").strip().upper()
             note = st.text_input("Comment")
-            if st.form_submit_button("Save transaction"):
+            if st.form_submit_button("Save transaction", disabled=not can_write):
                 if not ref or amt <= 0 or (kind == "Contribution" and not who):
                     st.error("Enter a code and amount, and select a member for contributions.")
                 elif has_live_reference(df_tx, ref):
@@ -322,7 +300,7 @@ if officer:
             month = st.text_input("Month (YYYY-MM)", value=datetime.now().strftime("%Y-%m"))
             f = st.file_uploader("File", type=["pdf", "csv"])
             note = st.text_input("Comment on this upload")
-            if st.form_submit_button("Upload statement") and f and month and note:
+            if st.form_submit_button("Upload statement", disabled=not can_write) and f and month and note:
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 safe_name = f"{month}_{src.replace(' ', '_')}_{stamp}_{f.name}"
                 mime = "text/csv" if f.name.lower().endswith(".csv") else "application/pdf"
@@ -342,7 +320,7 @@ if officer:
 
     with tabs[3]:
         bankcsv = st.file_uploader("Bank statement (CSV)", type="csv")
-        if bankcsv and st.button("Check records"):
+        if bankcsv and st.button("Check records", disabled=not can_write):
             lines = list(csv.reader(io.StringIO(bankcsv.getvalue().decode("utf-8-sig", "replace"))))
 
             def _num(x):
@@ -374,7 +352,7 @@ if officer:
             with st.form("void_form", clear_on_submit=True):
                 tx_pick = st.selectbox("Void a record (tx_id)", live["tx_id"].astype(str).tolist())
                 why = st.text_input("Reason")
-                if st.form_submit_button("Void record") and why.strip():
+                if st.form_submit_button("Void record", disabled=not can_write) and why.strip():
                     update_cell_by_id(
                         storage_cfg,
                         "contributions",
@@ -404,7 +382,7 @@ if officer:
             status = st.selectbox("Status", ["Active", "Matured", "Overdue", "Closed"])
             day = st.date_input("Figures as at")
             note = st.text_input("Note")
-            if st.form_submit_button("Add investment snapshot") and name.strip():
+            if st.form_submit_button("Add investment snapshot", disabled=not can_write) and name.strip():
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 append_row(
                     storage_cfg,
