@@ -1,142 +1,105 @@
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any
-import gspread
+from urllib import error, request
 import pandas as pd
-from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaInMemoryUpload
-
-SCOPES = [
-    "https://www.googleapis.com/auth/drive.file",
-    "https://www.googleapis.com/auth/spreadsheets",
-]
-
-SERVICE_ACCOUNT_FIELDS = (
-    "type",
-    "project_id",
-    "private_key_id",
-    "private_key",
-    "client_email",
-    "client_id",
-    "auth_uri",
-    "token_uri",
-    "auth_provider_x509_cert_url",
-    "client_x509_cert_url",
-)
 
 EXPECTED_HEADERS: dict[str, list[str]] = {
     "members": ["member_id", "full_name", "email", "role", "join_date", "status"],
     "accounts": ["account_id", "account_name", "institution", "current_balance", "as_of_date", "notes"],
     "investments": [
-        "investment_id",
-        "name",
-        "type",
-        "institution",
-        "principal",
-        "current_value",
-        "expected_rate",
-        "wht",
-        "start_date",
-        "maturity_date",
-        "status",
-        "as_of_date",
-        "note",
+        "investment_id", "name", "type", "institution", "principal", "current_value",
+        "expected_rate", "wht", "start_date", "maturity_date", "status", "as_of_date", "note",
     ],
     "contributions": [
-        "tx_id",
-        "date",
-        "kind",
-        "member_name",
-        "amount",
-        "channel",
-        "reference",
-        "month",
-        "comments",
-        "verified",
-        "void_reason",
-        "created_by",
+        "tx_id", "date", "kind", "member_name", "amount", "channel",
+        "reference", "month", "comments", "verified", "void_reason", "created_by",
     ],
     "verifications": [
-        "verification_id",
-        "month",
-        "source",
-        "file_name",
-        "drive_link",
-        "uploaded_by",
-        "timestamp_utc",
-        "comments",
+        "verification_id", "month", "source", "file_name", "drive_link",
+        "uploaded_by", "timestamp_utc", "comments",
     ],
 }
 
+EMPTY_DB: dict[str, list[dict[str, Any]]] = {k: [] for k in EXPECTED_HEADERS}
+
 
 def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
-    """Normalize [gcp_storage] and optional [storage] into one config dict."""
-    cfg: dict[str, Any] = {}
-
-    if "storage" in secrets_obj:
-        cfg.update(dict(secrets_obj["storage"]))
-
-    if "gcp_storage" in secrets_obj:
-        gcp = dict(secrets_obj["gcp_storage"])
-        for k, v in gcp.items():
-            cfg[k] = v
-
-    if "private_key" in cfg and isinstance(cfg["private_key"], str):
-        cfg["private_key"] = cfg["private_key"].replace("\\n", "\n")
-
-    return cfg
+    if "github_storage" in secrets_obj:
+        return dict(secrets_obj["github_storage"])
+    return {}
 
 
-def _build_credentials(storage_cfg: dict[str, Any]) -> Credentials:
-    info = {k: storage_cfg[k] for k in SERVICE_ACCOUNT_FIELDS if storage_cfg.get(k)}
-    if storage_cfg.get("universe_domain"):
-        info["universe_domain"] = storage_cfg["universe_domain"]
-
-    missing = [k for k in ("type", "private_key", "client_email", "token_uri") if not info.get(k)]
-    if missing:
-        raise ValueError(f"Missing service account field(s) in [gcp_storage]: {', '.join(missing)}")
-
-    return Credentials.from_service_account_info(info, scopes=SCOPES)
-
-
-def _sheets_client(storage_cfg: dict[str, Any]) -> gspread.Client:
-    return gspread.authorize(_build_credentials(storage_cfg))
-
-
-def _drive_service(storage_cfg: dict[str, Any]):
-    return build("drive", "v3", credentials=_build_credentials(storage_cfg), cache_discovery=False)
+def _api_request(method: str, url: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "millenia-chama-app",
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GitHub storage {exc.code}: {body}") from exc
 
 
-def _get_worksheet(storage_cfg: dict[str, Any], tab_name: str):
-    spreadsheet_id = str(storage_cfg.get("spreadsheet_id", "")).strip()
-    if not spreadsheet_id:
-        raise ValueError("Missing spreadsheet_id in [gcp_storage] / [storage] secrets.")
-    gc = _sheets_client(storage_cfg)
-    sh = gc.open_by_key(spreadsheet_id)
-    return sh.worksheet(tab_name)
+def _load_db(cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str | None]:
+    repo = str(cfg.get("repo", "")).strip()
+    path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
+    branch = str(cfg.get("branch", "main")).strip()
+    token = str(cfg.get("token", "")).strip()
+    if not (repo and token):
+        raise ValueError("Missing repo or token in [github_storage].")
+
+    url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}"
+    try:
+        doc = _api_request("GET", url, token)
+    except RuntimeError as exc:
+        if "404" in str(exc):
+            return {k: list(v) for k, v in EMPTY_DB.items()}, None
+        raise
+
+    raw = base64.b64decode(doc["content"]).decode("utf-8")
+    parsed = json.loads(raw) if raw.strip() else {}
+    db = {k: list(parsed.get(k, [])) for k in EXPECTED_HEADERS}
+    return db, doc.get("sha")
+
+
+def _save_db(cfg: dict[str, Any], db: dict[str, list[dict[str, Any]]], sha: str | None, message: str) -> None:
+    repo = str(cfg["repo"]).strip()
+    path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
+    branch = str(cfg.get("branch", "main")).strip()
+    token = str(cfg["token"]).strip()
+
+    url = f"https://api.github.com/repos/{repo}/contents/{path}"
+    encoded = base64.b64encode(json.dumps(db, indent=2).encode("utf-8")).decode("ascii")
+    payload: dict[str, Any] = {"message": message, "content": encoded, "branch": branch}
+    if sha:
+        payload["sha"] = sha
+    _api_request("PUT", url, token, payload)
 
 
 def read_tab(storage_cfg: dict[str, Any], tab_name: str) -> pd.DataFrame:
-    ws = _get_worksheet(storage_cfg, tab_name)
-    rows = ws.get_all_values()
+    db, _ = _load_db(storage_cfg)
     headers = EXPECTED_HEADERS.get(tab_name, [])
+    rows = db.get(tab_name, [])
     if not rows:
         return pd.DataFrame(columns=headers)
-
-    sheet_headers = [h.strip() for h in rows[0]]
-    data_rows = rows[1:]
-    if not data_rows:
-        return pd.DataFrame(columns=sheet_headers or headers)
-
-    width = len(sheet_headers)
-    normalized = [list(r[:width]) + [""] * max(0, width - len(r)) for r in data_rows]
-    return pd.DataFrame(normalized, columns=sheet_headers)
+    return pd.DataFrame(rows).reindex(columns=headers, fill_value="")
 
 
 def append_row(storage_cfg: dict[str, Any], tab_name: str, row_values: list[Any]) -> None:
-    ws = _get_worksheet(storage_cfg, tab_name)
-    ws.append_row(["" if v is None else v for v in row_values], value_input_option="USER_ENTERED")
+    headers = EXPECTED_HEADERS[tab_name]
+    record = {h: ("" if i >= len(row_values) or row_values[i] is None else row_values[i]) for i, h in enumerate(headers)}
+    db, sha = _load_db(storage_cfg)
+    db.setdefault(tab_name, []).append(record)
+    _save_db(storage_cfg, db, sha, f"Append {tab_name} record")
 
 
 def update_cell_by_id(
@@ -147,22 +110,17 @@ def update_cell_by_id(
     target_col: str,
     new_value: Any,
 ) -> bool:
-    ws = _get_worksheet(storage_cfg, tab_name)
-    rows = ws.get_all_values()
-    if not rows:
-        return False
-    headers = [h.strip() for h in rows[0]]
-    if id_col not in headers or target_col not in headers:
-        return False
-
-    id_idx = headers.index(id_col)
-    tgt_idx = headers.index(target_col) + 1
-
-    for r_idx, row in enumerate(rows[1:], start=2):
-        if len(row) > id_idx and str(row[id_idx]).strip() == str(id_value).strip():
-            ws.update_cell(r_idx, tgt_idx, "" if new_value is None else new_value)
-            return True
-    return False
+    db, sha = _load_db(storage_cfg)
+    rows = db.get(tab_name, [])
+    changed = False
+    for row in rows:
+        if str(row.get(id_col, "")).strip() == str(id_value).strip():
+            row[target_col] = "" if new_value is None else new_value
+            changed = True
+            break
+    if changed:
+        _save_db(storage_cfg, db, sha, f"Update {tab_name}.{target_col} for {id_value}")
+    return changed
 
 
 def has_live_reference(df_contributions: pd.DataFrame, ref: str) -> bool:
@@ -186,16 +144,12 @@ def push_file_to_drive(
     file_bytes: bytes,
     mime_type: str,
 ) -> dict[str, Any]:
-    folder_id = str(storage_cfg.get("folder_id", "")).strip()
-    if not folder_id:
-        raise ValueError("Missing folder_id in [gcp_storage] / [storage] secrets.")
-
-    service = _drive_service(storage_cfg)
-    metadata = {"name": file_name, "parents": [folder_id]}
-    media = MediaInMemoryUpload(file_bytes, mimetype=mime_type, resumable=False)
-
-    return (
-        service.files()
-        .create(body=metadata, media_body=media, fields="id, name, webViewLink")
-        .execute()
-    )
+    repo = str(storage_cfg["repo"]).strip()
+    branch = str(storage_cfg.get("branch", "main")).strip()
+    token = str(storage_cfg["token"]).strip()
+    vault_path = f"vault/{file_name}"
+    url = f"https://api.github.com/repos/{repo}/contents/{vault_path}"
+    encoded = base64.b64encode(file_bytes).decode("ascii")
+    res = _api_request("PUT", url, token, {"message": f"Upload statement {file_name}", "content": encoded, "branch": branch})
+    content = res.get("content", {})
+    return {"id": content.get("sha", ""), "name": file_name, "webViewLink": content.get("html_url", "")}
