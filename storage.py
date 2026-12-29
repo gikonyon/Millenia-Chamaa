@@ -62,6 +62,10 @@ def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
     return {}
 
 
+def is_writable(cfg: dict[str, Any]) -> bool:
+    return bool(str(cfg.get("repo", "")).strip() and str(cfg.get("token", "")).strip())
+
+
 def _api_request(
     method: str,
     url: str,
@@ -69,11 +73,12 @@ def _api_request(
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     headers = {
-        "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "millenia-chama-app",
     }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = request.Request(url, data=data, headers=headers, method=method)
     try:
@@ -89,8 +94,8 @@ def _load_db(cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str 
     path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
     branch = str(cfg.get("branch", "main")).strip()
     token = str(cfg.get("token", "")).strip()
-    if not (repo and token):
-        raise ValueError("Missing repo or token in [github_storage].")
+    if not repo:
+        raise ValueError("Missing repo in [github_storage].")
 
     url = f"https://api.github.com/repos/{repo}/contents/{path}?ref={branch}"
     try:
@@ -112,10 +117,12 @@ def _save_db(
     sha: str | None,
     message: str,
 ) -> None:
-    repo = str(cfg["repo"]).strip()
+    repo = str(cfg.get("repo", "")).strip()
     path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
     branch = str(cfg.get("branch", "main")).strip()
-    token = str(cfg["token"]).strip()
+    token = str(cfg.get("token", "")).strip()
+    if not (repo and token):
+        raise PermissionError("GitHub write token missing in [github_storage].")
 
     url = f"https://api.github.com/repos/{repo}/contents/{path}"
     encoded = base64.b64encode(json.dumps(db, indent=2).encode("utf-8")).decode("ascii")
@@ -187,9 +194,12 @@ def push_file_to_drive(
     file_bytes: bytes,
     mime_type: str,
 ) -> dict[str, Any]:
-    repo = str(storage_cfg["repo"]).strip()
+    repo = str(storage_cfg.get("repo", "")).strip()
     branch = str(storage_cfg.get("branch", "main")).strip()
-    token = str(storage_cfg["token"]).strip()
+    token = str(storage_cfg.get("token", "")).strip()
+    if not (repo and token):
+        raise PermissionError("GitHub write token missing in [github_storage].")
+
     vault_path = f"vault/{file_name}"
     url = f"https://api.github.com/repos/{repo}/contents/{vault_path}"
     encoded = base64.b64encode(file_bytes).decode("ascii")
