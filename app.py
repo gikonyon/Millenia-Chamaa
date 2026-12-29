@@ -1,5 +1,6 @@
 import csv
 import datetime as dt
+import hashlib
 import hmac
 import io
 import json
@@ -82,6 +83,19 @@ if not session_user:
                 st.rerun()
             else:
                 st.error("Invalid member email or access code.")
+
+    with st.expander("Secrets check (non-secret)"):
+        pin_hash = hashlib.sha256(officer_pin.encode("utf-8")).hexdigest()[:10]
+        st.write(
+            {
+                "secret_sections": sorted(list(secret_keys)),
+                "officers": officers,
+                "officer_pin_length": len(officer_pin),
+                "officer_pin_sha256_prefix": pin_hash,
+                "github_repo": str(st.secrets["github_storage"].get("repo", "")),
+                "github_token_set": bool(str(st.secrets["github_storage"].get("token", "")).strip()),
+            }
+        )
     st.stop()
 
 active_email = str(session_user["email"]).strip().lower()
