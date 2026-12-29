@@ -1,5 +1,6 @@
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import re
@@ -25,58 +26,94 @@ except Exception:
     secret_keys = set()
 
 missing = [k for k in ["auth", "access", "github_storage"] if k not in secret_keys]
-
 if missing:
     st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
     st.stop()
 
 auth_cfg = dict(st.secrets["auth"])
-missing_auth = [
-    k for k in ["redirect_uri", "cookie_secret", "client_id", "client_secret", "server_metadata_url"]
-    if not str(auth_cfg.get(k, "")).strip()
-]
-if missing_auth:
-    st.error("Auth secrets incomplete. Missing: " + ", ".join(missing_auth))
-    st.stop()
+access_cfg = dict(st.secrets["access"])
+officers = [str(e).strip().lower() for e in access_cfg.get("officers", [])]
+viewers = [str(e).strip().lower() for e in access_cfg.get("members", [])]
 
-# Clear stale OAuth query params if Google returned an error to avoid silent login loops.
 qp = st.query_params
 if "error" in qp:
-    err_code = qp.get("error")
-    err_desc = qp.get("error_description", "")
-    st.error(f"Google sign-in failed ({err_code}): {err_desc}")
-    if st.button("Reset sign-in state"):
+    st.error(f"Google sign-in failed ({qp.get('error')}): {qp.get('error_description', '')}")
+    if st.button("Clear OAuth error"):
         st.query_params.clear()
-        st.logout()
         st.rerun()
     st.stop()
 
-is_logged_in = hasattr(st, "user") and bool(getattr(st.user, "is_logged_in", False))
-if not is_logged_in:
+oauth_logged_in = hasattr(st, "user") and bool(getattr(st.user, "is_logged_in", False))
+oauth_email = str(getattr(st.user, "email", "")).strip().lower() if oauth_logged_in else ""
+oauth_verified = bool(getattr(st.user, "email_verified", True)) if oauth_logged_in else False
+
+# Optional fallback unlock if Google OAuth keeps bouncing back on /oauth2callback.
+fallback_code = str(access_cfg.get("fallback_officer_code", "")).strip()
+fallback_email = str(access_cfg.get("fallback_officer_email", officers[0] if officers else "gikonyo82@gmail.com")).strip().lower()
+
+if "manual_auth_email" not in st.session_state:
+    st.session_state["manual_auth_email"] = ""
+
+if oauth_logged_in and oauth_email:
+    active_email = oauth_email
+    email_verified = oauth_verified
+    auth_mode = "google"
+elif st.session_state["manual_auth_email"]:
+    active_email = st.session_state["manual_auth_email"]
+    email_verified = True
+    auth_mode = "fallback"
+else:
+    active_email = ""
+    email_verified = False
+    auth_mode = "none"
+
+if not active_email:
     st.title("Millenia Chama")
     st.caption("Sign in with your approved Google account to view the chama ledger.")
     st.button("Sign in with Google", on_click=st.login, type="primary")
+
     if "code" in qp or "state" in qp:
-        st.info(
-            "Returned from Google without an active session. Verify that "
-            "`[auth].redirect_uri`, `cookie_secret`, and `client_secret` match "
-            "Google Cloud Console, then reboot the app."
+        st.warning(
+            "Google returned to the app, but no session cookie was created. "
+            "Check that `redirect_uri` in Secrets matches Google Cloud Console "
+            "(`.../oauth2callback`), `client_secret` is active, and `Authlib` is installed."
         )
+        with st.expander("Auth config check (non-secret)"):
+            st.write(
+                {
+                    "redirect_uri": auth_cfg.get("redirect_uri", ""),
+                    "client_id_present": bool(str(auth_cfg.get("client_id", "")).strip()),
+                    "client_secret_present": bool(str(auth_cfg.get("client_secret", "")).strip()),
+                    "cookie_secret_present": bool(str(auth_cfg.get("cookie_secret", "")).strip()),
+                    "query_params_present": list(qp.keys()),
+                }
+            )
+
+    if fallback_code:
+        with st.expander("Temporary officer access (while OAuth callback is fixed)"):
+            entered_code = st.text_input("Officer access code", type="password")
+            if st.button("Unlock ledger"):
+                if hashlib.sha256(entered_code.encode()).hexdigest() == hashlib.sha256(fallback_code.encode()).hexdigest() and entered_code == fallback_code:
+                    st.session_state["manual_auth_email"] = fallback_email
+                    st.rerun()
+                else:
+                    st.error("Invalid access code.")
     st.stop()
 
-email = str(getattr(st.user, "email", "")).strip().lower()
-officers = [str(e).strip().lower() for e in st.secrets["access"].get("officers", [])]
-viewers = [str(e).strip().lower() for e in st.secrets["access"].get("members", [])]
+st.sidebar.markdown(f"**Signed in:** {active_email}")
+st.sidebar.caption(f"Auth mode: {auth_mode}")
+if auth_mode == "google":
+    st.sidebar.button("Sign out", on_click=st.logout)
+else:
+    if st.sidebar.button("Sign out"):
+        st.session_state["manual_auth_email"] = ""
+        st.rerun()
 
-st.sidebar.markdown(f"**Signed in:** {email or 'unknown'}")
-st.sidebar.button("Sign out", on_click=st.logout)
-
-email_verified = bool(getattr(st.user, "email_verified", True))
-if not email or email not in officers + viewers or not email_verified:
+if active_email not in officers + viewers or not email_verified:
     st.error("This account has no access. Ask a chama official to add it.")
     st.stop()
 
-officer = email in officers
+officer = active_email in officers
 storage_cfg = normalize_storage_config(st.secrets)
 
 
@@ -273,7 +310,7 @@ if officer:
                             note,
                             "Unverified",
                             "",
-                            email,
+                            active_email,
                         ],
                     )
                     st.cache_data.clear()
@@ -293,7 +330,7 @@ if officer:
                 append_row(
                     storage_cfg,
                     "verifications",
-                    [f"VER-{stamp}", month, src, safe_name, created.get("webViewLink", ""), email, stamp, note],
+                    [f"VER-{stamp}", month, src, safe_name, created.get("webViewLink", ""), active_email, stamp, note],
                 )
                 st.cache_data.clear()
                 st.success(f"Uploaded to GitHub Vault: {created.get('name')}")
@@ -344,7 +381,7 @@ if officer:
                         "tx_id",
                         tx_pick,
                         "void_reason",
-                        f"{why.strip()} ({email})",
+                        f"{why.strip()} ({active_email})",
                     )
                     st.cache_data.clear()
                     st.success(f"Voided {tx_pick}.")
