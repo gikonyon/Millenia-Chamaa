@@ -63,17 +63,20 @@ if not session_user:
         submitted = st.form_submit_button("Sign in", type="primary")
 
     if submitted:
-        allowed_officers = not officers or login_email in officers
-        allowed_members = login_email in officers + viewers
+        email_ok = bool(login_email) and (not officers or login_email in officers)
+        member_ok = bool(login_email) and (login_email in officers + viewers or (not officers and not viewers))
         if role_choice == "Officer":
-            if allowed_officers and _pin_matches(pin, officer_pin) and login_email:
+            if email_ok and _pin_matches(pin, officer_pin):
                 st.session_state["session_user"] = {"email": login_email, "role": "officer"}
                 st.rerun()
             else:
-                st.error("Invalid officer email or access code.")
+                st.error(
+                    "Invalid officer email or access code. "
+                    "Check `[access].officers`, `[access].officer_pin`, and reboot after saving Secrets."
+                )
         else:
             effective_member_pin = member_pin or officer_pin
-            if allowed_members and _pin_matches(pin, effective_member_pin) and login_email:
+            if member_ok and _pin_matches(pin, effective_member_pin):
                 role = "officer" if login_email in officers else "member"
                 st.session_state["session_user"] = {"email": login_email, "role": role}
                 st.rerun()
