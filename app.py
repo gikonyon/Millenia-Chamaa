@@ -30,19 +30,49 @@ if missing:
     st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
     st.stop()
 
-if not hasattr(st, "user") or not getattr(st.user, "is_logged_in", False):
+auth_cfg = dict(st.secrets["auth"])
+missing_auth = [
+    k for k in ["redirect_uri", "cookie_secret", "client_id", "client_secret", "server_metadata_url"]
+    if not str(auth_cfg.get(k, "")).strip()
+]
+if missing_auth:
+    st.error("Auth secrets incomplete. Missing: " + ", ".join(missing_auth))
+    st.stop()
+
+# Clear stale OAuth query params if Google returned an error to avoid silent login loops.
+qp = st.query_params
+if "error" in qp:
+    err_code = qp.get("error")
+    err_desc = qp.get("error_description", "")
+    st.error(f"Google sign-in failed ({err_code}): {err_desc}")
+    if st.button("Reset sign-in state"):
+        st.query_params.clear()
+        st.logout()
+        st.rerun()
+    st.stop()
+
+is_logged_in = hasattr(st, "user") and bool(getattr(st.user, "is_logged_in", False))
+if not is_logged_in:
     st.title("Millenia Chama")
-    st.button("Sign in with Google", on_click=st.login)
+    st.caption("Sign in with your approved Google account to view the chama ledger.")
+    st.button("Sign in with Google", on_click=st.login, type="primary")
+    if "code" in qp or "state" in qp:
+        st.info(
+            "Returned from Google without an active session. Verify that "
+            "`[auth].redirect_uri`, `cookie_secret`, and `client_secret` match "
+            "Google Cloud Console, then reboot the app."
+        )
     st.stop()
 
 email = str(getattr(st.user, "email", "")).strip().lower()
-officers = [e.strip().lower() for e in st.secrets["access"].get("officers", [])]
-viewers = [e.strip().lower() for e in st.secrets["access"].get("members", [])]
+officers = [str(e).strip().lower() for e in st.secrets["access"].get("officers", [])]
+viewers = [str(e).strip().lower() for e in st.secrets["access"].get("members", [])]
 
-st.sidebar.write(email)
+st.sidebar.markdown(f"**Signed in:** {email or 'unknown'}")
 st.sidebar.button("Sign out", on_click=st.logout)
 
-if email not in officers + viewers or not st.user.get("email_verified", True):
+email_verified = bool(getattr(st.user, "email_verified", True))
+if not email or email not in officers + viewers or not email_verified:
     st.error("This account has no access. Ask a chama official to add it.")
     st.stop()
 
