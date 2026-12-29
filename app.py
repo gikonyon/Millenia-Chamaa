@@ -24,9 +24,7 @@ try:
 except Exception:
     secret_keys = set()
 
-missing = [k for k in ["auth", "access"] if k not in secret_keys]
-if not ({"gcp_storage", "storage"} & secret_keys):
-    missing.append("gcp_storage")
+missing = [k for k in ["auth", "access", "github_storage"] if k not in secret_keys]
 
 if missing:
     st.error("Setup incomplete. Add these sections in Streamlit Secrets: " + ", ".join(missing))
@@ -97,7 +95,9 @@ if not df_inv.empty:
     inv_status = df_inv["status"].astype(str) if "status" in df_inv.columns else pd.Series("Active", index=df_inv.index)
     bank_df = df_inv[inv_type == "Bank account"]
     held_df = df_inv[(inv_type != "Bank account") & (inv_status != "Closed")]
-    income = float((held_df["principal"] * held_df["expected_rate"] / 100.0 * (1.0 - held_df["wht"] / 100.0)).sum())
+    income = float(
+        (held_df["principal"] * held_df["expected_rate"] / 100.0 * (1.0 - held_df["wht"] / 100.0)).sum()
+    )
     invested_total = float(held_df["principal"].sum())
     held_val_total = float(held_df["current_value"].sum())
     bank_total = float(bank_df["current_value"].sum())
@@ -142,7 +142,7 @@ with tabs[0]:
     if not df_inv.empty:
         st.dataframe(df_inv, hide_index=True, width="stretch")
     else:
-        st.info("No investments seeded yet. Add your 10 rows to the 'investments' tab in Google Sheets.")
+        st.info("No investments seeded yet. Add rows in the Investments tab or in data/millenia_ledger.json.")
     st.caption("Expected income is a full-year estimate at today's amounts and rates, not a promise.")
 
 with tabs[1]:
@@ -195,7 +195,14 @@ if officer:
                 append_row(
                     storage_cfg,
                     "members",
-                    [f"MEM-{stamp}", n.strip(), m_email.strip().lower(), "Member", datetime.now().strftime("%Y-%m-%d"), "Active"],
+                    [
+                        f"MEM-{stamp}",
+                        n.strip(),
+                        m_email.strip().lower(),
+                        "Member",
+                        datetime.now().strftime("%Y-%m-%d"),
+                        "Active",
+                    ],
                 )
                 st.cache_data.clear()
                 st.success(f"Added {n.strip()}.")
@@ -240,7 +247,7 @@ if officer:
                         ],
                     )
                     st.cache_data.clear()
-                    st.success("Transaction saved to Google Sheets.")
+                    st.success("Transaction saved to GitHub.")
                     st.rerun()
 
         with st.form("file_form", clear_on_submit=True):
@@ -259,7 +266,7 @@ if officer:
                     [f"VER-{stamp}", month, src, safe_name, created.get("webViewLink", ""), email, stamp, note],
                 )
                 st.cache_data.clear()
-                st.success(f"Uploaded to Drive Vault: {created.get('name')}")
+                st.success(f"Uploaded to GitHub Vault: {created.get('name')}")
                 st.rerun()
 
         if not df_ver.empty:
@@ -317,7 +324,10 @@ if officer:
         with st.form("inv_form", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             name = c1.text_input("Name")
-            typ = c2.selectbox("Type", ["Bank account", "SACCO", "Money market", "Fixed income", "Rental", "Loan", "Other"])
+            typ = c2.selectbox(
+                "Type",
+                ["Bank account", "SACCO", "Money market", "Fixed income", "Rental", "Loan", "Other"],
+            )
             place = c3.text_input("Institution")
             c4, c5, c6, c7 = st.columns(4)
             principal = c4.number_input("Invested / Principal (KES)", min_value=0.0, step=1000.0)
@@ -332,7 +342,21 @@ if officer:
                 append_row(
                     storage_cfg,
                     "investments",
-                    [f"INV-{stamp}", name.strip(), typ, place.strip(), principal, curr_val, rate, wht, "", "", status, day.strftime("%Y-%m-%d"), note],
+                    [
+                        f"INV-{stamp}",
+                        name.strip(),
+                        typ,
+                        place.strip(),
+                        principal,
+                        curr_val,
+                        rate,
+                        wht,
+                        "",
+                        "",
+                        status,
+                        day.strftime("%Y-%m-%d"),
+                        note,
+                    ],
                 )
                 st.cache_data.clear()
                 st.success("Investment snapshot added.")
