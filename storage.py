@@ -10,16 +10,43 @@ EXPECTED_HEADERS: dict[str, list[str]] = {
     "members": ["member_id", "full_name", "email", "role", "join_date", "status"],
     "accounts": ["account_id", "account_name", "institution", "current_balance", "as_of_date", "notes"],
     "investments": [
-        "investment_id", "name", "type", "institution", "principal", "current_value",
-        "expected_rate", "wht", "start_date", "maturity_date", "status", "as_of_date", "note",
+        "investment_id",
+        "name",
+        "type",
+        "institution",
+        "principal",
+        "current_value",
+        "expected_rate",
+        "wht",
+        "start_date",
+        "maturity_date",
+        "status",
+        "as_of_date",
+        "note",
     ],
     "contributions": [
-        "tx_id", "date", "kind", "member_name", "amount", "channel",
-        "reference", "month", "comments", "verified", "void_reason", "created_by",
+        "tx_id",
+        "date",
+        "kind",
+        "member_name",
+        "amount",
+        "channel",
+        "reference",
+        "month",
+        "comments",
+        "verified",
+        "void_reason",
+        "created_by",
     ],
     "verifications": [
-        "verification_id", "month", "source", "file_name", "drive_link",
-        "uploaded_by", "timestamp_utc", "comments",
+        "verification_id",
+        "month",
+        "source",
+        "file_name",
+        "drive_link",
+        "uploaded_by",
+        "timestamp_utc",
+        "comments",
     ],
 }
 
@@ -27,12 +54,18 @@ EMPTY_DB: dict[str, list[dict[str, Any]]] = {k: [] for k in EXPECTED_HEADERS}
 
 
 def normalize_storage_config(secrets_obj: Any) -> dict[str, Any]:
+    """Normalize [github_storage] into a storage config dict."""
     if "github_storage" in secrets_obj:
         return dict(secrets_obj["github_storage"])
     return {}
 
 
-def _api_request(method: str, url: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _api_request(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
@@ -71,7 +104,12 @@ def _load_db(cfg: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], str 
     return db, doc.get("sha")
 
 
-def _save_db(cfg: dict[str, Any], db: dict[str, list[dict[str, Any]]], sha: str | None, message: str) -> None:
+def _save_db(
+    cfg: dict[str, Any],
+    db: dict[str, list[dict[str, Any]]],
+    sha: str | None,
+    message: str,
+) -> None:
     repo = str(cfg["repo"]).strip()
     path = str(cfg.get("path", "data/millenia_ledger.json")).strip().lstrip("/")
     branch = str(cfg.get("branch", "main")).strip()
@@ -96,7 +134,10 @@ def read_tab(storage_cfg: dict[str, Any], tab_name: str) -> pd.DataFrame:
 
 def append_row(storage_cfg: dict[str, Any], tab_name: str, row_values: list[Any]) -> None:
     headers = EXPECTED_HEADERS[tab_name]
-    record = {h: ("" if i >= len(row_values) or row_values[i] is None else row_values[i]) for i, h in enumerate(headers)}
+    record = {
+        h: ("" if i >= len(row_values) or row_values[i] is None else row_values[i])
+        for i, h in enumerate(headers)
+    }
     db, sha = _load_db(storage_cfg)
     db.setdefault(tab_name, []).append(record)
     _save_db(storage_cfg, db, sha, f"Append {tab_name} record")
@@ -129,27 +170,4 @@ def has_live_reference(df_contributions: pd.DataFrame, ref: str) -> bool:
     target = ref.strip().upper()
     if not target:
         return False
-    refs = df_contributions["reference"].astype(str).str.strip().str.upper()
-    if "void_reason" in df_contributions.columns:
-        voids = df_contributions["void_reason"].astype(str).str.strip()
-        live_mask = (refs == target) & (voids == "")
-    else:
-        live_mask = refs == target
-    return bool(live_mask.any())
-
-
-def push_file_to_drive(
-    storage_cfg: dict[str, Any],
-    file_name: str,
-    file_bytes: bytes,
-    mime_type: str,
-) -> dict[str, Any]:
-    repo = str(storage_cfg["repo"]).strip()
-    branch = str(storage_cfg.get("branch", "main")).strip()
-    token = str(storage_cfg["token"]).strip()
-    vault_path = f"vault/{file_name}"
-    url = f"https://api.github.com/repos/{repo}/contents/{vault_path}"
-    encoded = base64.b64encode(file_bytes).decode("ascii")
-    res = _api_request("PUT", url, token, {"message": f"Upload statement {file_name}", "content": encoded, "branch": branch})
-    content = res.get("content", {})
-    return {"id": content.get("sha", ""), "name": file_name, "webViewLink": content.get("html_url", "")}
+    refs =
