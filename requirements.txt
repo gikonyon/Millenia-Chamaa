@@ -1,5 +1,2 @@
 streamlit[auth]>=1.42.0
 pandas>=2.2.0
-google-api-python-client>=2.140.0
-google-auth>=2.35.0
-gspread>=6.1.0
